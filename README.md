@@ -1,91 +1,165 @@
 # Dino's ESPHome Spa
 
-An ESPHome configuration for Balboa-controlled spas that adds a **Ready At** heat-up planner. You tell it when you want to get in, and it works out when to start heating. It learns how fast *your* spa heats up, so its estimates improve over time.
+An ESPHome controller for Balboa-controlled spas. **Version 2 uses its own spa component, written from scratch** (it no longer depends on any other GitHub project), and is built around one idea: **ask once, and the controller makes the spa do it.**
+
+- Set the mode, temperature, jet speed, light, filter times or clock, and the ESP32 keeps sending the command, one at a time, until the spa reports it has changed. You don't have to check in Home Assistant that it was accepted.
+- A **Ready At** heat-up planner that learns how fast *your* spa heats, so the spa is ready when you want to get in.
+- A one-switch **Clean Cycle** (jet runs, then everything is put back).
+- Settable **filter schedules** that the spa is held to.
 
 It runs entirely on the ESP32, so it keeps working if Home Assistant is down, and everything shows up in Home Assistant automatically.
 
-📖 **Write-up:** [A Ready At heat-up planner for my Balboa spa with ESPHome](https://www.matthews.casa/ready-at-heat-up-planner-balboa-spa-esphome/) on [Dean's Workbench](https://www.matthews.casa)
+📖 **Write-up of the original planner:** [A Ready At heat-up planner for my Balboa spa with ESPHome](https://www.matthews.casa/ready-at-heat-up-planner-balboa-spa-esphome/) on [Dean's Workbench](https://www.matthews.casa)
 
-> ### Built on esphome-balboa-spa by Brian Feucht
-> All the hard work of talking to the spa is done by **[brianfeucht/esphome-balboa-spa](https://github.com/brianfeucht/esphome-balboa-spa)**, Brian Feucht's ESPHome external component. It reads the Balboa controller's serial protocol and provides the thermostat, jets, lights, filters, fault log and everything else. This repository is just a configuration that sits on top of it. Please star his project, read his README and report component issues there.
->
-> His component builds on the original UART reader from [Dakoriki/ESPHome-Balboa-Spa](https://github.com/Dakoriki/ESPHome-Balboa-Spa).
+> ### Credits
+> Version 1 of this repository was built on **[brianfeucht/esphome-balboa-spa](https://github.com/brianfeucht/esphome-balboa-spa)** by Brian Feucht, which itself builds on [Dakoriki/ESPHome-Balboa-Spa](https://github.com/Dakoriki/ESPHome-Balboa-Spa). Those projects showed what the Balboa bus looks like and are well worth a look (star them, and use them if you want a general-purpose component). Version 2 replaces the component with a new one focused on reliable commands, but the groundwork is theirs. Both are BSD 2-Clause licensed.
 
 ---
 
 ## Contents
 
-- [What you get](#what-you-get)
+- [Why a new component?](#why-a-new-component)
 - [What you need](#what-you-need)
 - [Installing](#installing)
-- [Rest, Ready, High and Low: what the spa modes mean](#rest-ready-high-and-low-what-the-spa-modes-mean)
+- [Controls](#controls)
+- [Sensors](#sensors)
+- [Rest, Ready, High and Low](#rest-ready-high-and-low)
+- [Jets and the clean-up cycle](#jets-and-the-clean-up-cycle)
+- [Clean Cycle](#clean-cycle)
+- [Filter schedule](#filter-schedule)
 - [The Ready At planner](#the-ready-at-planner)
-  - [Using it](#using-it)
-  - [Every Ready At entity explained](#every-ready-at-entity-explained)
-  - [How it works](#how-it-works)
-  - [Status messages](#status-messages)
-- [The esphome-balboa-spa options](#the-esphome-balboa-spa-options)
-- [Other settings in this config](#other-settings-in-this-config)
+- [Priming](#priming)
+- [How the commands work](#how-the-commands-work)
+- [Protocol notes](#protocol-notes)
 - [Using it from Home Assistant](#using-it-from-home-assistant)
 - [Known issues and tips](#known-issues-and-tips)
 - [Credits and licence](#credits-and-licence)
 
 ---
 
-## What you get
+## Why a new component?
 
-Everything from esphome-balboa-spa, configured and named consistently:
+The Balboa bus gives a client **one outgoing message each time the spa polls it**, and the spa **never acknowledges** a command. The only proof is the status broadcast it sends about once a second. Rest/Ready, jets and lights are **toggles**, not "set to X". The result with a simple component:
 
-- **Thermostat**: water temperature, target temperature, Rest/Ready mode and High/Low range
-- **Jets** (as a 2-speed fan: Off / Low / High), **lights**, **blower**
-- **Status**: heater, circulation pump, rest mode, high range, connected
-- **Filter cycles**: view and set filter 1 and 2 start times and durations, disable filter 2
-- **Spa clock** with a Sync button, **fault log** (code, message, when) and **reminders** with Clear
-- Wi-Fi signal (dBm and %) and a Restart button
+- A second command sent before the first is transmitted **overwrites** it (for example setting the temperature and the mode in the same moment drops one).
+- Sending "off" twice **switches the spa back on**.
+- A command during priming, or while the spa is busy, is **silently lost**.
 
-Plus the additions in this repository:
+This component keeps the **wanted state** and sorts that out itself:
 
-- **Ready At**: set a time, switch the schedule on, and the spa heats up so it's ready when you are
-- **A learned heat-up rate**: after every heat-up of an hour or more it updates its "minutes per 0.5°C", blending in each new run so it follows the seasons
-- **A fresh temperature check**: when you switch Ready At on, the spa briefly runs its pump to get a real water temperature before planning
-- **Last Heat-up**: a plain-English record of the last heating run, e.g. `31.0 to 38.5°C in 4h 53m, 19.5 min per 0.5°C, 24 Oct 05:29 (learned)`
-- **It recalculates immediately** when you change the target temperature or Ready At time
+1. A request is **accepted** straight away.
+2. At the spa's next poll it sends **one** command, then watches the status broadcast.
+3. If nothing changed it retries with back-off (6 s, 12 s, ... up to 60 s), waits while the spa is priming, and gives up after 30 minutes.
+4. A toggle is only sent when the spa is **not already** in the wanted state, so repeating a request is safe.
+5. Progress is shown in **Command Status**.
+
+Controls show what you **asked for** while a change is on its way, then the spa's real value.
 
 ## What you need
 
-- A Balboa spa controller (the kind esphome-balboa-spa supports: see [his README](https://github.com/brianfeucht/esphome-balboa-spa))
+- A Balboa spa controller on the RS-485 bus (tested with a TP600/TP400 style panel)
 - An ESP32 board wired to the spa's control board via an RS-485 interface. This config uses a **Lolin (WEMOS) S2 Mini** with TX on GPIO38 and RX on GPIO40. Change the `esp32:` and `uart:` sections for your hardware.
 - [ESPHome](https://esphome.io) 2026.8 or newer (the ESPHome Builder add-on in Home Assistant is the easiest way)
 
-For wiring and hardware, follow the esphome-balboa-spa project and its community. This repository doesn't cover it.
+Wiring is not covered here. Look at the Balboa projects above and their communities.
 
 ## Installing
 
-1. In ESPHome Builder, create a new device for your ESP32 (or open your existing spa device).
-2. Replace its YAML with **[spa.yaml](spa.yaml)** from this repository.
-3. Open **Secrets** (top-right menu in ESPHome Builder) and add the values from **[secrets.example.yaml](secrets.example.yaml)**: your Wi-Fi name and password, an API encryption key and a password for the fallback hotspot.
-4. Check these sections match your setup:
-   - `esp32:` board, and `uart:` pins
-   - `balboa_spa:` → `spa_temp_scale` (`C` or `F`, as your spa is set)
-   - `time:` → `sntp` → `timezone`
-   - The entities: remove any your spa doesn't have, or add extra jets and lights (see [the options](#the-esphome-balboa-spa-options))
-5. Press **Validate**, then **Install**.
-6. In Home Assistant, accept the newly discovered ESPHome device.
+1. Copy **`spa.yaml`** and the whole **`components/hottub_spa`** folder into your ESPHome config folder (keep the folder layout: `components` sits next to `spa.yaml`).
+2. Add the values from **`secrets.example.yaml`** to your ESPHome `secrets.yaml`: Wi-Fi name and password, an API encryption key and a fallback hotspot password.
+3. Check these in `spa.yaml`:
+   - `esp32:` board and `uart:` pins
+   - the `timezone` substitution at the top
+   - the filter 1 defaults at the top (`filter1_start`, `filter1_duration`)
+4. **Validate**, then **Install**.
+5. In Home Assistant, accept the newly discovered ESPHome device.
+
+Nothing is downloaded from GitHub at build time: `external_components` points at the local `components` folder.
+
+> This was written without being able to compile or test off the spa. It has been checked against the Balboa manual and a running spa, but treat anything new to you (jet stepping, filter setting, Clean Cycle) as "watch it the first time".
 
 ---
 
-## Rest, Ready, High and Low: what the spa modes mean
+## Controls
 
-Balboa spas have two independent settings, and esphome-balboa-spa maps them onto the thermostat:
-
-| Spa setting | Thermostat in Home Assistant | What it does |
+| Entity | Type | What it does |
 |---|---|---|
-| **Ready** | mode **Heat** | Heats whenever the water drops below the set temperature. Checks the temperature regularly. |
-| **Rest** | mode **Off** | Only heats during filter cycles. Saves energy, but the water temperature is only measured while the pump runs. |
-| **High range** | preset **Home** | The higher temperature range (up to 40°C / 104°F). |
-| **Low range** | preset **Eco** | The lower range. The spa keeps a separate set temperature for each range. |
+| **Mode** | select: Rest / Ready | Rest = heats only during filter cycles. Ready = keeps the set temperature. |
+| **Set Temperature** | number 10-40 °C, step 0.5 | Target temperature. Low range tops out near 37 °C, high range starts near 26.5 °C; if the spa refuses, Command Status says why. |
+| **Jet 1** | select: Off / Low / High | Pump 1. The spa's button is a toggle that steps off, low, high, so the controller steps it until the spa reports the speed you asked for. See [Jets and the clean-up cycle](#jets-and-the-clean-up-cycle). |
+| **LED Lights** | switch | The spa light. |
+| **Clean Cycle** | switch | Runs the cleaning routine ([below](#clean-cycle)). Turn it off to stop early. |
+| **Set Filter 1 Start Time**, **Set Filter 1 Duration** | text, `HH:MM` | The filter 1 schedule you want. The spa is made to match and re-checked every hour. Kept through restarts. |
+| **Set Filter 2 Start Time**, **Set Filter 2 Duration** | text, `HH:MM` | Filter 2. Changing either switches filter 2 on. |
+| **Disable Filter 2** | button | Switches filter 2 off. |
+| **Sync Spa Time** | button | Sets the spa's clock from the ESP32's internet clock. |
+| **Clear Reminder** | button | Clears the reminder the spa is showing (like pressing a temperature button on the panel). Press once per reminder if several are due. |
+| **Request Fault Log** | button | Re-reads the spa's last fault log entry. |
+| **Refresh Temperature** | button | Gets a current water temperature (see [below](#the-fresh-temperature-check)). |
+| **Ready At**, **Ready At Schedule** | text + switch | The [heat-up planner](#the-ready-at-planner). |
+| **Heat-up Minutes per 0.5°C**, **Cool-down °C per Hour**, **Ready At Margin**, **Back to Rest After** | numbers (config) | Planner settings. |
+| **Restart** | button | Restarts the ESP32 (the spa keeps running). |
 
-"Off" doesn't turn the spa off. It's Rest mode. If your target is above the low range's limit (around 37°C on many spas), you'll need High range.
+## Sensors
+
+| Entity | Meaning |
+|---|---|
+| **Current Temperature**, **Target Temperature** | From the spa's status. The spa only measures the water while a pump runs, so in Rest mode the current value can be old. |
+| **Fresh Temperature**, **Fresh Temperature Time** | The last reading taken while the pump was running, and when. |
+| **Connected** | The controller is registered on the bus and receiving status. |
+| **Heat State**, **Circulation Pump**, **High Range**, **Rest Mode** | Straight from the status. |
+| **Clean-up Cycle** | On while the spa's automatic clean-up cycle is running (pump 1 low, by itself). |
+| **Command Pending** | On while something you asked for is accepted but not yet confirmed. |
+| **Command Status** | Latest progress: `Accepted`, `Sending (try n)`, `Retrying (n)`, `Confirmed`, `Gave up`, `Rejected`, or a reason (priming, range). |
+| **Clean Cycle Status** | `STARTED`, `Running - jet run n of 4`, `FINISHED`, `STOPPED`, `JET STILL ON`, `NOT STARTED`. Handy for phone notifications. |
+| **Spa Time** | The spa's clock. |
+| **Filter 1 Config**, **Filter 2 Config** | The schedule the spa actually has, e.g. `00:30 for 00:15`, or `Off`. |
+| **Reminder** | `None`, `Test GFCI`, `Change Water`, `Clean Filter`, `Check Sanitizer`, `Check pH`, `Fault`, or `Unknown (0x..)`. |
+| **Fault Message** | The spa's **last logged** fault and its age, e.g. `19: Priming Mode (logged 37 days ago)`. The spa keeps one entry and never clears it, so an old entry is history, not a live fault. |
+| **Ready At Status**, **Heating Starts At**, **Heat-up Time Needed**, **Last Heat-up** | Planner output. |
+| **Raw Status** | Raw status bytes, for diagnosing. |
+| **WiFi Signal dB / Percent** | Diagnostic. |
+
+---
+
+## Rest, Ready, High and Low
+
+| Spa setting | What it does |
+|---|---|
+| **Ready** | Heats whenever the water drops below the set temperature. Checks the temperature regularly ("polling", about every 30 minutes). |
+| **Rest** | Only heats during filter cycles. Saves energy, but the water temperature is only measured while the pump runs. |
+| **High range** | The higher range (up to 40 °C / 104 °F). |
+| **Low range** | The lower range (up to about 37 °C). The spa keeps a separate set temperature for each range. |
+
+"Rest" doesn't turn the spa off. If your target is above the low range's limit you need High range. Pressing a jet while in Rest starts the spa's own **Ready-in-Rest**: it heats to the set temperature for up to an hour.
+
+## Jets and the clean-up cycle
+
+From the Balboa manual:
+
+- Pump 1 **low** times out after 30 minutes, **high** after 15.
+- After any jet use, a **clean-up cycle** starts 30 minutes later and runs pump 1 low for 30 minutes or more. Some spas let you change this under Preferences (`CLN-UP`, 0-4 hours).
+- Pump 1 low also runs **by itself** for heating, polling and filter cycles. The panel **cannot** switch that off, and pressing the jet button then only moves it to high.
+
+So if you ask for **Jet 1 Off** while pump 1 low is running by itself, the controller **stops and says so** in Command Status, rather than flipping the pump between low and high. It also gives up after four tries if the pump simply won't switch off.
+
+## Clean Cycle
+
+Turn on **Clean Cycle** after putting the cleaning fluid in. The ESP32:
+
+1. Checks the spa is connected (otherwise `NOT STARTED`).
+2. Remembers the current mode and target temperature.
+3. Sets Ready mode at 27 °C (the spa must be in low range to hold a target below about 27 °C).
+4. If the spa is showing the **Change Water** reminder it is cleared (the water is changed after the cleaning fluid). Other reminders are left alone.
+5. Runs Jet 1 on **High** for four runs of **15 min 10 s** (high speed times out after 15 minutes, so each run restarts it): about an hour.
+6. Switches the jet off and checks it went off (`JET STILL ON` if not).
+7. Restores the previous temperature and mode, then `FINISHED`.
+
+Turning the switch off early stops it and restores the previous settings the same way.
+
+## Filter schedule
+
+**Set Filter 1 Start Time** and **Set Filter 1 Duration** hold the schedule you want. The spa sometimes forgets its filter times, so it is re-checked every hour and set again if it differs. **Filter 1 Config** / **Filter 2 Config** show what the spa really has. Setting any Filter 2 value switches filter 2 on; **Disable Filter 2** switches it off. The defaults come from the `filter1_start` and `filter1_duration` substitutions.
 
 ---
 
@@ -94,180 +168,148 @@ Balboa spas have two independent settings, and esphome-balboa-spa maps them onto
 ### Using it
 
 1. Set **Ready At** to the time you want to get in, 24-hour, e.g. `19:30`.
-2. Make sure the spa's target temperature is what you want.
+2. Make sure the target temperature is what you want.
 3. Leave the spa in **Rest** and switch **Ready At Schedule** on.
 
-That's it. The spa briefly switches to Ready to take a fresh water temperature, works out the start time (shown in **Heating Starts At**), and goes back to Rest. At the start time it switches to Ready and heats. It repeats every day until you switch the schedule off.
+The spa briefly switches to Ready to take a fresh water temperature, works out the start time (shown in **Heating Starts At**), and goes back to Rest. At the start time it switches to Ready and heats. It repeats daily until you switch the schedule off.
 
-### Every Ready At entity explained
-
-**Controls**
-
-| Entity | Type | What it does |
-|---|---|---|
-| **Ready At** | text, `HH:MM` | The time you want the spa ready. 24-hour, e.g. `07:00` or `19:30`. Changing it re-plans straight away. Kept through restarts. |
-| **Ready At Schedule** | switch | Turns the planner on or off. Switching it on runs the [temperature check](#the-fresh-temperature-check). Switching it off cancels any check in progress and stops planning. It doesn't switch the spa out of Ready if heating has already started. Kept through restarts. |
-
-**Information**
-
-| Entity | Type | What it shows |
-|---|---|---|
-| **Ready At Status** | text sensor | What the planner is doing right now (see [Status messages](#status-messages)). |
-| **Heating Starts At** | text sensor | When heating will start, `HH:MM`, or `--` when the schedule is off. |
-| **Heat-up Time Needed** | sensor, minutes | How long the next heat-up is expected to take, including the margin. |
-| **Last Heat-up** | text sensor | The most recent heating run of 10 minutes or more: start and end temperature, time taken, the minutes per 0.5°C it measured, when it finished, and whether it was long enough to learn from. Kept through restarts. |
-
-**Settings** (shown under *Configuration* on the device page in Home Assistant)
+### Settings
 
 | Entity | Default | Range | What it does |
 |---|---|---|---|
-| **Heat-up Minutes per 0.5°C** | 20 min | 5–90 | How long your spa takes to raise the water by half a degree. This is the starting guess. It's updated automatically after every heating run of an hour or more, and you can also set it yourself. |
-| **Cool-down °C per Hour** | 0.3 °C/h | 0–2 | How fast the water is assumed to cool while the spa rests. Used to estimate the temperature between readings. Raise it in cold weather or if your cover is poor, lower it if the spa is often ready too early. |
-| **Ready At Margin** | 15 min | 0–120 | Extra time added to every heat-up, so it's ready a little early rather than late. |
-| **Back to Rest After** | 0 h | 0–12 | Hours after the Ready At time to switch the spa back to Rest. `0` means stay in Ready. For example, `3` with Ready At `19:00` returns to Rest at 22:00. |
+| **Heat-up Minutes per 0.5°C** | 20 min | 5-90 | How long your spa takes to raise the water by half a degree. A starting guess, updated automatically after every heating run of an hour or more. |
+| **Cool-down °C per Hour** | 0.3 | 0-2 | How fast the water cools while resting. Used to estimate the temperature between readings. |
+| **Ready At Margin** | 15 min | 0-120 | Extra time added to every heat-up, so it is ready a little early rather than late. |
+| **Back to Rest After** | 0 h | 0-12 | Hours after the Ready At time to return to Rest. `0` stays in Ready. |
 
 ### How it works
 
-**Estimating the water temperature.** In Rest mode the spa only measures the water while the pump is running, so the reading can be hours old. The planner remembers the last reading it trusts: one taken while the pump was running, while heating, in Ready mode, or right after the temperature changed. Between readings it subtracts **Cool-down °C per Hour** for each hour that has passed. If there's no reading at all yet, it assumes the water is 6°C short of the target.
+**Estimating the water temperature.** In Rest mode the spa only measures the water while the pump runs. The planner remembers the last reading it trusts (pump running, heating, Ready mode, or the reading just changed) and subtracts **Cool-down °C per Hour** for each hour since. With no reading at all it assumes the water is 6 °C short of the target.
 
 **Working out the start time.**
 
 ```
-half-degrees short = (target − estimated temperature) ÷ 0.5, rounded up
-time needed       = half-degrees short × Heat-up Minutes per 0.5°C + Ready At Margin
-heating starts at = Ready At − time needed
+half-degrees short = (target - estimated temperature) / 0.5, rounded up
+time needed        = half-degrees short x Heat-up Minutes per 0.5°C + Ready At Margin
+heating starts at  = Ready At - time needed
 ```
 
-It recalculates every minute, and immediately when the target temperature, Ready At time, cool-down rate, margin or back-to-rest setting changes. When the time left until Ready At is no more than the time needed, it switches the spa to Ready. If you set Ready At too late for a full heat-up, it starts straight away and gets as close as it can.
+It recalculates every minute, and immediately when a setting changes. When the time left is no more than the time needed, it switches the spa to Ready.
 
 #### The fresh temperature check
 
-When you switch **Ready At Schedule** on and the spa is in Rest:
+When you switch **Ready At Schedule** on (or press **Refresh Temperature**) with the spa in Rest:
 
-1. It waits until the ESP32 is talking to the spa (up to 2 minutes), so it never toggles Rest/Ready blind.
+1. It waits until the spa is talking.
 2. It switches to **Ready**, which makes the spa run its circulation pump.
-3. It waits for the pump to start (up to 2 minutes), then another 60 seconds so the sensor is reading the actual water.
-4. It takes that temperature as the trusted reading and switches back to **Rest**, unless the new reading shows it's already time to heat, in which case it stays in Ready.
+3. It waits for the pump, then 60 more seconds so the sensor reads the actual water.
+4. It takes that as the trusted reading and goes back to **Rest** (unless it is already time to heat).
 
-The whole check takes about 1–3 minutes. While it runs, the status says *Checking water temperature…*. If the spa is already in Ready, the check is skipped because the reading is already fresh. It doesn't run when the ESP32 starts up with the schedule already on, so it won't fight other automations that run at boot.
+If the pump is already running or the spa is heating, the current reading is already fresh and is used straight away.
 
 #### Learning the heat-up rate
 
-Every time the heater runs, the planner notes the starting temperature and time, and keeps updating the latest temperature and time while it heats. When the heater stops:
-
-- **Runs of 10 minutes or more** are recorded in **Last Heat-up**.
-- **Runs of 60 minutes or more that raised the water by at least 0.5°C** also update **Heat-up Minutes per 0.5°C**. The new value is 70% the old figure and 30% this run's measurement (limited to 5–90 minutes), rounded to the nearest 0.5. Seasonal changes come through over a few runs, without one odd run throwing it out.
-
-The run in progress is saved, so a restart of the ESP32 in the middle of a heat-up doesn't lose it. The run's length is measured to the last moment it was actually seen heating, so time the ESP32 was offline isn't counted.
-
-**Temperature units.** The planner works in steps of 0.5 of whatever unit your spa uses. With `spa_temp_scale: F`, the rate is effectively minutes per 0.5°F and the cool-down rate is °F per hour. Set the starting values to suit.
+Every heating run of 10 minutes or more is recorded in **Last Heat-up**. Runs of 60 minutes or more that raised the water by at least 0.5 °C also update **Heat-up Minutes per 0.5°C**: 70% old value, 30% this run's measurement (limited to 5-90 minutes). Seasonal changes come through over a few runs without one odd run throwing it out. The run in progress survives a restart.
 
 ### Status messages
 
 | Ready At Status | Meaning |
 |---|---|
-| `Off` | Ready At Schedule is switched off. |
-| `Waiting for the clock` | The ESP32 hasn't got the time from the internet yet (shortly after boot). |
-| `Waiting for the spa` | The ESP32 isn't receiving data from the spa controller. Check the wiring and the *Connected* sensor. |
-| `Set Ready At as HH:MM` | The Ready At text isn't a valid 24-hour time. |
+| `Off` | The schedule is off. |
+| `Waiting for the clock` | No internet time yet (just after boot). |
+| `Waiting for the spa` | Not receiving data from the spa. Check wiring and **Connected**. |
+| `Set Ready At as HH:MM` | The text isn't a valid 24-hour time. |
 | `Checking water temperature…` | The fresh temperature check is running. |
-| `Will heat from 16:25` | Planned and waiting. Heating will start at the time shown. |
-| `Heating, ready by 19:30` | Heating has started for today's Ready At time. |
-| `Up to temperature` | The water has reached the target before the Ready At time. |
-| `Enjoy! Back to Rest at 22:30` | Past the Ready At time, with **Back to Rest After** set. It will return to Rest at the time shown. |
+| `Will heat from 16:25` | Planned and waiting. |
+| `Heating, ready by 19:30` | Heating has started. |
+| `Up to temperature` | Reached the target before the Ready At time. |
+| `Enjoy! Back to Rest at 22:30` | Past the Ready At time, with **Back to Rest After** set. |
 
 ---
 
-## The esphome-balboa-spa options
+## Priming
 
-Everything below comes from Brian's component. Each part is optional, so include only what your spa has. **[His README](https://github.com/brianfeucht/esphome-balboa-spa#readme)** is the definitive reference, with more detail, the fault code table and the latest options.
+After the spa is powered up it primes for about 5 minutes and ignores commands. The controller assumes priming when it reconnects with pump 1 already running, says so in Command Status, and holds commands until it ends, then carries on, so a command issued during priming still happens.
 
-**`balboa_spa:` (the hub)**
+## How the commands work
 
-| Option | What it does |
-|---|---|
-| `spa_temp_scale` | `C` or `F`, matching how your spa is set. |
-| `client_id` | Optional. Overrides the automatically assigned client ID on the spa bus. |
+Each thing you can ask for (mode, temperature, jet, light, filter schedule, clock, clear reminder) is a separate *want*. Rules:
 
-**`climate:`** — the thermostat (target and current temperature, Rest/Ready and High/Low as [described above](#rest-ready-high-and-low-what-the-spa-modes-mean)). Use `visual:` to set the minimum, maximum and step shown in Home Assistant.
+- At most **one** command is sent per spa poll, and not within 4 seconds of the previous one.
+- A *want* is judged only against the spa's **status broadcast**; toggles need 5 seconds to show before they are judged.
+- Retries back off (6 s per attempt, up to 60 s) and stop after 30 minutes (`Gave up`).
+- Commands wait while priming, or if no fresh status has arrived in the last 4 seconds.
+- Entering the same request twice does nothing the second time.
 
-**`water_heater:`** — an alternative to `climate:` with three modes: Off (Rest), Eco (Ready + low range) and Performance (Ready + high range). Use one or the other, not both. This config uses `climate:`.
+## Protocol notes
 
-**`fan:`** — jets with speed control (Off / Low / High): `jet_1` to `jet_4`. Each accepts:
-
-| Option | Default | What it does |
-|---|---|---|
-| `max_toggle_attempts` | 5 | How many times to retry if the spa ignores a change (for example, while it's heating). |
-| `discard_updates` | 20 | How many spa status updates to ignore after each command, while the spa catches up. |
-
-**`switch:`** — simple on/off controls: `jet1` to `jet4` (with the same two options), `blower`, `light`, `light2` and `filter2` (enable/disable filter cycle 2). Use either the fan or the switch for a given jet, not both.
-
-**`light:`** — `light` and `light2` as proper Home Assistant lights. Use these *or* the `light`/`light2` switches, not both. This config uses the switch for its single light.
-
-**`binary_sensor:`** — `blower`, `highrange`, `circulation`, `restmode`, `heatstate`, `connected` (the ESP32 is talking to the spa), `filter1_running` and `filter2_running`.
-
-**`sensor:`** — numeric versions of `blower`, `highrange`, `circulation`, `restmode` and `heatstate`, plus the fault log: `fault_code`, `fault_total_entries`, `fault_current_entry` and `fault_days_ago`.
-
-**`text:`** (settable, `H:MM` or `HH:MM`, 24-hour) — `spa_time`, `filter1_start_time`, `filter1_duration`, `filter2_start_time` and `filter2_duration`. They fill in from the spa automatically and update if someone changes the settings on the spa panel.
-
-**`text_sensor:`** — `spa_time`, `filter1_config` and `filter2_config` (JSON such as `{"start":"01:00","duration":"02:00"}`, or `disabled`), `fault_message` (the fault in words), `fault_log_time`, `reminder` (e.g. *Clean Filter*, *Check pH*) and `component_version`.
-
-**`button:`** — `sync_time` (sets the spa clock from the ESP32's time; needs `api:` and `time:`), `disable_filter2`, `request_fault_log` (refreshes the fault log) and `clear_reminder` (clears the reminder shown on the panel; press once per reminder).
-
-## Other settings in this config
-
-| Setting | Why |
-|---|---|
-| `logger: logs: BalboaSpa.CRC: NONE` | The spa's serial bus picks up electrical noise from the heater and pumps, and CRC errors are normal. This hides them while keeping other logs. |
-| `uart: rx_buffer_size: 512` | Enough buffer for the busy spa bus. On the ESP-IDF framework it must be over 128. |
-| `web_server:` | The ESP32's own web page and REST API on port 80. Handy for testing, and needed by apps that talk to the ESP32 directly. Add `auth:` with a username and password if your network isn't trusted. |
-| `time: sntp` | The ESP32's own clock from the internet, so the planner keeps working if Home Assistant is down. The `homeassistant` time source is kept as well. |
-| `wifi: ap:` with a password | If Wi-Fi is lost, the ESP32 starts a hotspot so you can reconfigure it. It's password-protected, so nobody nearby can take it over. |
-| `external_components: ref: main` | Uses the latest esphome-balboa-spa. Pin it to a release tag or commit if you want every build to be identical. |
-| WiFi Signal dB / Percent | Signal strength, handy because spas are often at the far end of the garden. |
-| Restart button | Restarts the ESP32 only. The spa keeps running. |
+- Frame: `7E <len> <dest> <src> <type> <data...> <crc> 7E`. `len` counts the length byte, addressing, type, data and crc. CRC-8, polynomial 0x07, initial value 0x02, final xor 0x02.
+- Registration: the spa asks `FE BF 00` for new clients; we answer `FE BF 01 02 <hash>`; it assigns a channel `FE BF 02 <chan> <hash>`; we acknowledge `<chan> BF 03`. If the spa stops polling us for 10 s, or another client answers on our channel, we register again.
+- Each poll `<chan> BF 06` ("clear to send") is answered with one message, or `<chan> BF 07` (nothing to send).
+- Messages we send: `0x20` set temperature (half degrees C), `0x21` set time, `0x23` set filter times, `0x11 <item>` toggle (`0x51` rest/ready, `0x04` jet 1, `0x11` light, `0x03` clear reminder), `0x22` read requests (fault log `20 FF 00`, filter settings `01 00 00`).
+- Status `FF AF 13`: target temperature byte 25, current temperature byte 7 (`0xFF` = unknown), rest mode byte 10, heating bit 4 of byte 15, high range bit 2 of byte 15, jet 1 bits 0-1 of byte 16, circulation bit 1 of byte 18, light byte 19 == `0x03`, clean-up cycle byte 24 low nibble `0x0C`, reminder byte 6.
+- A reading that jumps more than 5 °C is ignored until it has held for a minute.
 
 ## Using it from Home Assistant
 
-Every entity appears on the device's page under Settings > Devices & services > ESPHome. Entity IDs depend on your device name. With `friendly_name: "Spa"` they look like `switch.spa_ready_at_schedule`, `text.spa_ready_at`, `sensor.spa_ready_at_status` and so on.
+Every entity appears on the device page under Settings > Devices & services > ESPHome. With `friendly_name: "Spa"` they look like `select.spa_mode`, `number.spa_set_temperature`, `select.spa_jet_1`, `switch.spa_clean_cycle` and so on.
 
-Example: get a phone notification when the spa is up to temperature.
+Ask once, no retry loops needed:
+
+```yaml
+actions:
+  - action: select.select_option
+    target:
+      entity_id: select.spa_mode
+    data:
+      option: Ready
+  - action: number.set_value
+    target:
+      entity_id: number.spa_set_temperature
+    data:
+      value: 38
+```
+
+If you need to know it has finished, wait for `binary_sensor.spa_command_pending` to turn off.
+
+Phone notification when the clean cycle ends:
 
 ```yaml
 automation:
-  - alias: "Spa is ready"
+  - alias: "Spa clean cycle finished"
     triggers:
       - trigger: state
-        entity_id: sensor.spa_ready_at_status
-        to: "Up to temperature"
+        entity_id: sensor.spa_clean_cycle_status
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.to_state.state.startswith(('FINISHED', 'JET STILL ON')) }}"
     actions:
       - action: notify.mobile_app_your_phone
         data:
-          message: "The spa is up to temperature"
+          message: "{{ trigger.to_state.state }}"
 ```
 
-If you already have Home Assistant automations that switch the spa between Rest and Ready on a schedule, use either those or Ready At, not both, or they may undo each other.
+If other automations switch the spa between Rest and Ready, use those or the Ready At planner, not both, or they may undo each other.
 
 ## Known issues and tips
 
-- **Don't use a `datetime` entity in the same config.** Adding one (for example `datetime: platform: template, type: time`) currently stops esphome-balboa-spa's Sync Spa Time button from compiling, with `expected primary-expression before '(' token` in `sync_time_button.cpp`. ESPHome's `time` namespace clashes with the C `time()` call there. That's why Ready At is a text entity. The fix is a one-line change in the component (`::time(nullptr)`). Check esphome-balboa-spa's issues for its status.
-- **ESP32-S2/S3/C3 boards on the Arduino framework.** Check esphome-balboa-spa's README for the `ARDUINO_USB_CDC_ON_BOOT=0` build flag, which some ESPHome versions need on boards with native USB.
-- **Temperature shows as unknown.** After a restart, the spa doesn't report a water temperature until its pump has run. In Rest mode that can be a while. Switching to Ready, or running the Ready At temperature check, gets a reading.
-- **Jets or lights don't change while heating.** Some spas block changes during heating or filter cycles. The component retries automatically (see `max_toggle_attempts`).
-- **Ready too early or too late?** Adjust **Cool-down °C per Hour** first, then **Ready At Margin**. Check **Last Heat-up** to see what rate it measured.
+- **Temperature shows as unknown.** In Rest mode the spa doesn't report a temperature until its pump has run. Switch to Ready or use **Refresh Temperature**.
+- **Jet won't turn off.** If it is the spa's own clean-up cycle, heating or polling, it can't be switched off from the panel; Command Status says so and it stops by itself.
+- **The Fault Message is old.** The spa keeps only its last fault and never clears it. Check the age shown.
+- **Temperature units.** The planner works in 0.5 steps of °C. This component assumes the spa is set to **Celsius**.
+- **A rewrite, so test it.** Everything here is new in version 2. Try each control once while you are watching the spa.
 
 ## Credits and licence
 
-- **[esphome-balboa-spa](https://github.com/brianfeucht/esphome-balboa-spa)** by **Brian Feucht**, the ESPHome component this config is built on and which does all the communication with the spa. BSD 2-Clause licence.
-- **[ESPHome-Balboa-Spa](https://github.com/Dakoriki/ESPHome-Balboa-Spa)** by Dakoriki, the original UART reader that esphome-balboa-spa is based on.
+- **[esphome-balboa-spa](https://github.com/brianfeucht/esphome-balboa-spa)** by Brian Feucht and **[ESPHome-Balboa-Spa](https://github.com/Dakoriki/ESPHome-Balboa-Spa)** by Dakoriki: the earlier projects whose work on the Balboa bus this builds on.
+- The Balboa TP600 / TP400 user guide, for the jet, clean-up, Ready-in-Rest and reminder behaviour described above.
 - **[ESPHome](https://esphome.io)** and **[Home Assistant](https://www.home-assistant.io)**.
 
-This configuration and documentation are by Dean Matthews and released under the [BSD 2-Clause licence](LICENSE), the same licence as esphome-balboa-spa.
+This configuration, component and documentation are by Dean Matthews and released under the [BSD 2-Clause licence](LICENSE).
 
-Not affiliated with or endorsed by Balboa Water Group. "Balboa" is used only to describe compatible equipment. You're controlling a heater and pumps, so use this at your own risk and keep an eye on it when you first set it up.
+Not affiliated with or endorsed by Balboa Water Group. "Balboa" is used only to describe compatible equipment. You are controlling a heater and pumps: use this at your own risk and keep an eye on it when you first set it up.
 
 ## More from Dean's Workbench
 
-- **This project's write-up:** [A Ready At heat-up planner for my Balboa spa with ESPHome](https://www.matthews.casa/ready-at-heat-up-planner-balboa-spa-esphome/)
 - **Website:** [www.matthews.casa](https://www.matthews.casa): articles on Home Assistant, automation, PowerShell and music
 - **Other projects:** [echo-home-stream](https://github.com/axelthefatcat/echo-home-stream) (play your own audio stream on Amazon Echo) and [dinos-discogs-tagger](https://github.com/axelthefatcat/dinos-discogs-tagger) (fix music tags with PowerShell)

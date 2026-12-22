@@ -1,18 +1,20 @@
-# =============================================================================
-# Dino's ESPHome Spa
-# https://github.com/axelthefatcat/dinos-esphome-spa
-#
-# ESPHome config for a Balboa-controlled spa, built on Brian Feucht's
-# esphome-balboa-spa component (https://github.com/brianfeucht/esphome-balboa-spa),
-# which does all the work of talking to the spa. This file adds a "Ready At"
-# heat-up planner that learns how fast your spa heats.
-#
-# Before you install:
-#   1. Copy secrets.example.yaml to your ESPHome secrets.yaml and fill it in.
-#   2. Check the board, UART pins and temperature scale match your build.
-#   3. Set your time zone under time: > sntp.
-#   4. Remove any entities your spa doesn't have (see the README).
-# =============================================================================
+# ---------------------------------------------------------------------------------------------
+# Dino's ESPHome Spa - Balboa spa controller (ESP32 on the spa's RS485 bus).
+# Uses the LOCAL component in components/hottub_spa (nothing is pulled from GitHub). The component
+# keeps the WANTED mode / temperature / jet / light / filter / clock and sends one command at a time
+# until the tub reports it, retrying with back-off (and waiting while the tub is priming), so Home
+# Assistant only has to ask once. Progress is shown in "Command Status"; "Command Pending" is on
+# while something is still on its way. See README.md for every control.
+# ---------------------------------------------------------------------------------------------
+substitutions:
+  timezone: "Europe/London"   # your time zone (tz database name)
+  # The default filter 1 schedule (the Set Filter 1 ... boxes change it later; the tub is checked hourly).
+  filter1_start: "00:30"
+  filter1_duration: "00:15"
+  filter1_start_h: "0"
+  filter1_start_m: "30"
+  filter1_dur_h: "0"
+  filter1_dur_m: "15"
 
 esphome:
   name: "spa"
@@ -20,60 +22,76 @@ esphome:
   min_version: 2026.8.0
   name_add_mac_suffix: False
   project:
-    name: Dino.ESP32
-    version: 1.0.0
+    name: dinos.esphome-spa
+    version: 2.0.0
+  on_boot:
+    priority: -150
+    then:
+      - lambda: |-
+          // hand the entities to the spa component, which publishes to them when things change
+          id(spa)->bind_current_temp(id(s_current_temp));
+          id(spa)->bind_target_temp(id(s_target_temp));
+          id(spa)->bind_connected(id(spa_connected));
+          id(spa)->bind_heating(id(spa_heating));
+          id(spa)->bind_circulation(id(spa_circ));
+          id(spa)->bind_high_range(id(spa_high_range));
+          id(spa)->bind_rest(id(spa_rest));
+          id(spa)->bind_pending(id(spa_pending));
+          id(spa)->bind_cleanup(id(spa_cleanup));
+          id(spa)->bind_status(id(tub_set_status));
+          id(spa)->bind_spa_time(id(spa_time_text));
+          id(spa)->bind_filter1(id(spa_f1_config));
+          id(spa)->bind_filter2(id(spa_f2_config));
+          id(spa)->bind_fault(id(spa_fault_text));
+          id(spa)->bind_reminder(id(spa_reminder_text));
+          id(spa)->bind_raw(id(spa_raw_text));
+          id(spa)->bind_mode_select(id(tub_mode));
+          id(spa)->bind_set_temp(id(tub_setpoint));
+          id(spa)->bind_jet1(id(tub_jet1));
+          id(spa)->bind_light(id(tub_light));
 
 esp32:
   board: lolin_s2_mini
   framework:
     type: arduino
 
+# Enable logging
 logger:
   level: INFO
-  logs:
-    BalboaSpa.CRC: NONE  # The spa bus is electrically noisy; hide the CRC error spam
 
-# Home Assistant API
+# Enable Home Assistant API
 api:
   encryption:
     key: !secret api_encryption_key
 
-# Over-the-air updates
+# Allow Over-The-Air updates
 ota:
   - platform: esphome
+    encryption:
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  # Optional: a fixed address makes the spa easy to find on your network.
-  # manual_ip:
-  #   static_ip: 192.168.1.50
-  #   gateway: 192.168.1.1
-  #   subnet: 255.255.255.0
-  #   dns1: 192.168.1.1
-  # Fallback hotspot if Wi-Fi is lost. Always give it a password.
   ap:
     password: !secret fallback_ap_password
 
 captive_portal:
 
-# Web page and REST API on the ESP32 (also used by apps that talk to it directly).
-# Add auth: with a username and password if your network isn't trusted.
 web_server:
   port: 80
 
 time:
   - platform: homeassistant
     id: ha_time
-  - platform: sntp  # The ESP32's own clock, so Ready At works even if Home Assistant is down
+  - platform: sntp          # own clock, so the Ready At schedule works even if HA is down
     id: spa_clock
-    timezone: Europe/London  # Change to your time zone
+    timezone: ${timezone}
 
 external_components:
   - source:
-      type: git
-      url: https://github.com/brianfeucht/esphome-balboa-spa
-      ref: main  # You can pin this to a release tag or commit for repeatable builds
+      type: local
+      path: components
+    components: [hottub_spa]
 
 uart:
   id: spa_uart_bus
@@ -83,56 +101,182 @@ uart:
   parity: NONE
   stop_bits: 1
   baud_rate: 115200
-  rx_buffer_size: 512  # 512+ recommended; must be over 128 on ESP-IDF
+  rx_buffer_size: 512
 
-balboa_spa:
+hottub_spa:
   id: spa
-  spa_temp_scale: C  # C or F, to match how your spa is set up
+  uart_id: spa_uart_bus
 
-# ---------------------------------------------------------------------------
-# Spa controls and sensors (from esphome-balboa-spa)
-# ---------------------------------------------------------------------------
-fan:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    jet_1:
-      name: "Jet 1"
-      max_toggle_attempts: 5  # Optional, default: 5
-      discard_updates: 20     # Optional, default: 20
+# ---------------------------------------------------------------------------------------------
+# Controls (these are the way to command the tub - ask once, the tub is made to match)
+# ---------------------------------------------------------------------------------------------
+select:
+  - platform: template
+    name: "Jet 1"
+    id: tub_jet1
+    icon: mdi:chart-bubble
+    options: ["Off", "Low", "High"]
+    optimistic: false
+    set_action:
+      - lambda: |-
+          id(spa)->want_jet1_speed(x == "Off" ? 0 : (x == "Low" ? 1 : 2));
+  - platform: template
+    name: "Mode"
+    id: tub_mode
+    icon: mdi:hot-tub
+    options: ["Rest", "Ready"]
+    optimistic: false
+    set_action:
+      - lambda: id(spa)->want_ready(x == "Ready");
 
-climate:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    name: "Spa Thermostat"
-    id: spa_therm
-    on_state:
-      - script.execute: ready_at_update  # Re-plan as soon as the target temperature changes
-    visual:
-      min_temperature: 10 °C
-      max_temperature: 40 °C
-      temperature_step: 0.5 °C
+number:
+  # Target temperature. Shows the wanted value while a change is on its way, then the tub's value.
+  - platform: template
+    name: "Set Temperature"
+    id: tub_setpoint
+    icon: mdi:thermometer
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 10
+    max_value: 40
+    step: 0.5
+    optimistic: false
+    mode: slider
+    set_action:
+      - lambda: id(spa)->want_temp(x);
+
+  - platform: template
+    name: "Heat-up Minutes per 0.5°C"
+    id: heat_rate
+    icon: mdi:thermometer-chevron-up
+    unit_of_measurement: "min"
+    min_value: 5
+    max_value: 90
+    step: 0.5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Cool-down °C per Hour"
+    id: cool_rate
+    on_value:
+      - script.execute: ready_at_update
+    icon: mdi:thermometer-chevron-down
+    unit_of_measurement: "°C/h"
+    min_value: 0
+    max_value: 2
+    step: 0.05
+    initial_value: 0.3
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Ready At Margin"
+    id: plan_margin
+    on_value:
+      - script.execute: ready_at_update
+    icon: mdi:timer-plus-outline
+    unit_of_measurement: "min"
+    min_value: 0
+    max_value: 120
+    step: 5
+    initial_value: 15
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Back to Rest After"
+    id: rest_after
+    on_value:
+      - script.execute: ready_at_update
+    icon: mdi:sleep
+    unit_of_measurement: "h"
+    min_value: 0
+    max_value: 12
+    step: 0.5
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+switch:
+  - platform: template
+    name: "LED Lights"
+    id: tub_light
+    icon: mdi:led-strip-variant
+    optimistic: false
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(spa)->want_light(true);
+    turn_off_action:
+      - lambda: id(spa)->want_light(false);
+  # Clean cycle (replaces the Home Assistant script). On = run it, off = stop it early. It sets the tub to
+  # Ready at 27C, runs Jet 1 on High for four runs of 15 min 10 s (high times out after 15 min), switches
+  # the jet off, then puts the mode and temperature back. If the tub is showing the "Change Water" reminder
+  # it is cleared when the cycle starts (the water is always changed after the cleaning fluid).
+  # Progress is in "Clean Cycle Status".
+  - platform: template
+    name: "Clean Cycle"
+    id: clean_switch
+    icon: mdi:hot-tub
+    optimistic: true
+    restore_mode: DISABLED
+    turn_on_action:
+      - script.execute: clean_cycle
+    turn_off_action:
+      - script.execute: clean_stop
+
+  - platform: template
+    name: "Ready At Schedule"
+    id: ready_plan
+    icon: mdi:calendar-clock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - if:   # not when the switch is just being restored at boot
+          condition:
+            lambda: return millis() > 60000;
+          then:
+            - script.execute: temp_probe
+    on_turn_off:
+      - script.stop: temp_probe
+      - lambda: |-
+          id(plan_started) = false;
+          if (id(probe_active)) {
+            id(probe_active) = false;
+            id(spa)->want_ready(false);   // the probe put it in Ready: put it back
+          }
 
 sensor:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    blower:
-      name: Blower
-    fault_code:
-      name: Fault Code
-    fault_total_entries:
-      name: Fault Total Entries
-    fault_current_entry:
-      name: Fault Current Entry
-    fault_days_ago:
-      name: Fault Days Ago
+  - platform: template
+    name: "Current Temperature"
+    id: s_current_temp
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: "Target Temperature"
+    id: s_target_temp
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
 
-  - platform: wifi_signal
+  - platform: wifi_signal # Reports the WiFi signal strength/RSSI in dB
     name: "WiFi Signal dB"
     id: wifi_signal_db
     update_interval: 60s
     entity_category: "diagnostic"
 
-  - platform: copy
+  - platform: copy # Reports the WiFi signal strength in %
     source_id: wifi_signal_db
     name: "WiFi Signal Percent"
     filters:
@@ -140,8 +284,21 @@ sensor:
     unit_of_measurement: "%"
     entity_category: "diagnostic"
 
-  # Ready At planner: how long the next heat-up will take
+  # Last temperature taken while the pump was running, so it is a true current reading
   - platform: template
+    name: "Fresh Temperature"
+    id: fresh_temp
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    icon: mdi:thermometer-check
+    update_interval: 60s
+    lambda: |-
+      if (std::isnan(id(fresh_val))) return NAN;
+      return id(fresh_val);
+
+  - platform: template # Ready At planner: how long the next heat-up will take
     name: "Heat-up Time Needed"
     id: heat_needed
     unit_of_measurement: "min"
@@ -150,42 +307,95 @@ sensor:
     update_interval: never
 
 binary_sensor:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    highrange:
-      name: High Range
-    circulation:
-      name: Circulation Pump
-      id: spa_circ  # Used by the Ready At temperature check
-    restmode:
-      name: Rest Mode
-    heatstate:
-      name: Heat State
-    connected:
-      name: Connected
+  - platform: template
+    name: "Connected"
+    id: spa_connected
+  - platform: template
+    name: "Heat State"
+    id: spa_heating
+  - platform: template
+    name: "Circulation Pump"
+    id: spa_circ
+  - platform: template
+    name: "High Range"
+    id: spa_high_range
+  - platform: template
+    name: "Rest Mode"
+    id: spa_rest
+  # The tub's automatic clean-up cycle (pump 1 low runs by itself after jet use; it cannot be switched off)
+  - platform: template
+    name: "Clean-up Cycle"
+    id: spa_cleanup
+    icon: mdi:broom
+  # On while a command (mode, temperature, jet, ...) is accepted but not yet confirmed by the tub
+  - platform: template
+    name: "Command Pending"
+    id: spa_pending
+    icon: mdi:timer-sand
 
 text:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    spa_time:
-      name: "Set Spa Time"
-      mode: TEXT
-    filter1_start_time:
-      name: "Set Filter 1 Start Time"
-      mode: TEXT
-    filter1_duration:
-      name: "Set Filter 1 Duration"
-      mode: TEXT
-    filter2_start_time:
-      name: "Set Filter 2 Start Time"
-      mode: TEXT
-    filter2_duration:
-      name: "Set Filter 2 Duration"
-      mode: TEXT
-
-  # Ready At planner: the time you want to get in (24-hour, e.g. 19:30).
-  # A text entity rather than a datetime one: adding a datetime entity currently stops
-  # esphome-balboa-spa's Sync Spa Time button from compiling (see the README).
+  # Filter schedule. These are the schedule you want: the tub is made to match, and checked every hour
+  # (the tub sometimes forgets its filter times). Format HH:MM, 24h. Changing a Filter 2 value switches
+  # filter 2 on; use the "Disable Filter 2" button to switch it off.
+  - platform: template
+    name: "Set Filter 1 Start Time"
+    id: f1_start
+    icon: mdi:filter-cog
+    mode: TEXT
+    optimistic: true
+    restore_value: true
+    initial_value: "${filter1_start}"
+    min_length: 4
+    max_length: 5
+    pattern: "^([01]?[0-9]|2[0-3]):[0-5][0-9]$"
+    set_action:
+      - lambda: |-
+          int h = 0, m = 0;
+          if (sscanf(x.c_str(), "%d:%d", &h, &m) == 2) id(spa)->want_f1_start(h, m);
+  - platform: template
+    name: "Set Filter 1 Duration"
+    id: f1_duration
+    icon: mdi:filter-cog
+    mode: TEXT
+    optimistic: true
+    restore_value: true
+    initial_value: "${filter1_duration}"
+    min_length: 4
+    max_length: 5
+    pattern: "^([01]?[0-9]|2[0-3]):[0-5][0-9]$"
+    set_action:
+      - lambda: |-
+          int h = 0, m = 0;
+          if (sscanf(x.c_str(), "%d:%d", &h, &m) == 2) id(spa)->want_f1_duration(h, m);
+  - platform: template
+    name: "Set Filter 2 Start Time"
+    id: f2_start
+    icon: mdi:filter-cog-outline
+    mode: TEXT
+    optimistic: true
+    initial_value: "12:00"
+    min_length: 4
+    max_length: 5
+    pattern: "^([01]?[0-9]|2[0-3]):[0-5][0-9]$"
+    set_action:
+      - lambda: |-
+          int h = 0, m = 0;
+          if (sscanf(x.c_str(), "%d:%d", &h, &m) == 2) id(spa)->want_f2_start(h, m);
+  - platform: template
+    name: "Set Filter 2 Duration"
+    id: f2_duration
+    icon: mdi:filter-cog-outline
+    mode: TEXT
+    optimistic: true
+    initial_value: "01:00"
+    min_length: 4
+    max_length: 5
+    pattern: "^([01]?[0-9]|2[0-3]):[0-5][0-9]$"
+    set_action:
+      - lambda: |-
+          int h = 0, m = 0;
+          if (sscanf(x.c_str(), "%d:%d", &h, &m) == 2) id(spa)->want_f2_duration(h, m);
+  # Ready At planner: the time you want to get in (24h, e.g. 19:30)
   - platform: template
     name: "Ready At"
     id: ready_at
@@ -202,22 +412,52 @@ text:
       - script.execute: ready_at_update
 
 text_sensor:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    spa_time:
-      name: "Spa Time"
-    filter1_config:
-      name: "Filter 1 Config"
-    filter2_config:
-      name: "Filter 2 Config"
-    fault_message:
-      name: "Fault Message"
-    fault_log_time:
-      name: "Fault Log Time"
-    reminder:
-      name: "Reminder"
-    component_version:
-      name: "Component Version"
+  - platform: template
+    name: "Spa Time"
+    id: spa_time_text
+  - platform: template
+    name: "Filter 1 Config"
+    id: spa_f1_config
+    on_value:
+      - script.execute: enforce_filter1
+  - platform: template
+    name: "Filter 2 Config"
+    id: spa_f2_config
+  - platform: template
+    name: "Fault Message"
+    id: spa_fault_text
+  - platform: template
+    name: "Reminder"
+    id: spa_reminder_text
+  - platform: template
+    name: "Raw Status"
+    id: spa_raw_text
+    entity_category: diagnostic
+
+  # Clean cycle progress. Starts with STARTED / FINISHED / JET STILL ON / NOT STARTED / STOPPED so Home Assistant
+  # can send the phone notifications.
+  - platform: template
+    name: "Clean Cycle Status"
+    id: clean_status
+    icon: mdi:broom
+    update_interval: never
+
+  # Progress of commands sent to the tub: Accepted / Sending / Retrying / Confirmed / Gave up
+  - platform: template
+    name: "Command Status"
+    id: tub_set_status
+    icon: mdi:send-check-outline
+    update_interval: never
+
+  # When "Fresh Temperature" was taken
+  - platform: template
+    name: "Fresh Temperature Time"
+    id: fresh_temp_time
+    icon: mdi:clock-outline
+    update_interval: 60s
+    lambda: |-
+      if (id(fresh_ts) == 0) return std::string("--");
+      return ESPTime::from_epoch_local(id(fresh_ts)).strftime("%d %b %H:%M");
 
   # Ready At planner
   - platform: template
@@ -237,59 +477,77 @@ text_sensor:
     update_interval: never
 
 button:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    sync_time:
-      name: "Sync Spa Time"
-    disable_filter2:
-      name: "Disable Filter 2"
-    request_fault_log:
-      name: "Request Fault Log"
-    clear_reminder:
-      name: "Clear Reminder"
+  - platform: template
+    name: "Sync Spa Time"
+    icon: mdi:clock-check
+    on_press:
+      - lambda: |-
+          auto t = id(spa_clock).now();
+          if (t.is_valid()) id(spa)->want_time(t.hour, t.minute);
+          else id(spa)->set_status("Cannot set the clock: no time source yet");
+  - platform: template
+    name: "Disable Filter 2"
+    icon: mdi:filter-off
+    on_press:
+      - lambda: id(spa)->want_f2_off();
+  - platform: template
+    name: "Request Fault Log"
+    on_press:
+      - lambda: id(spa)->request_fault_refresh();
+  - platform: template
+    name: "Clear Reminder"
+    on_press:
+      - lambda: id(spa)->want_clear_reminder();
   - platform: restart
     name: "Restart"
     entity_category: diagnostic
-
-switch:
-  - platform: balboa_spa
-    balboa_spa_id: spa
-    light:
-      name: "LED Lights"
-
-  # Ready At planner on/off
+  # Gets a current water temperature reading (see the refresh_temp script)
   - platform: template
-    name: "Ready At Schedule"
-    id: ready_plan
-    icon: mdi:calendar-clock
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
-    on_turn_on:
-      - if:  # Not when the switch is just being restored at boot
-          condition:
-            lambda: return millis() > 60000;
-          then:
-            - script.execute: temp_probe
-    on_turn_off:
-      - script.stop: temp_probe
-      - lambda: |-
-          id(plan_started) = false;
-          if (id(probe_active)) {
-            id(probe_active) = false;
-            auto call = id(spa_therm).make_call();
-            call.set_mode(climate::CLIMATE_MODE_OFF);  // the check put it in Ready: put it back
-            call.perform();
-          }
+    name: "Refresh Temperature"
+    icon: mdi:thermometer-check
+    on_press:
+      - script.execute: refresh_temp
 
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Ready At planner
-# Set "Ready At" and turn on "Ready At Schedule". The spa works out how long it
-# needs to heat (learned minutes per 0.5°C x half-degrees short + margin) and
-# switches from Rest to Ready at the right moment. Repeats every day.
+# Set "Ready At" and turn on "Ready At Schedule". Every minute the tub works out
+# how long it needs to heat (learned minutes per 0.5°C x degrees short + margin)
+# and switches from Rest to Ready mode at the right moment. Repeats daily.
 # Every heating run of an hour or more updates "Heat-up Minutes per 0.5°C".
-# =============================================================================
+# ---------------------------------------------------------------------------
 globals:
-  - id: probe_active        # true while Ready At is taking a fresh temperature reading
+  - id: clean_prev_ready   # tub mode before the clean cycle
+    type: bool
+    initial_value: 'false'
+  - id: clean_prev_temp    # target temperature before the clean cycle
+    type: float
+    initial_value: 'NAN'
+  - id: clean_run          # jet runs done so far
+    type: int
+    initial_value: '0'
+  - id: fresh_val          # last confirmed fresh water temperature (kept through restarts)
+    type: float
+    restore_value: true
+    initial_value: 'NAN'
+  - id: fresh_ts           # when it was taken
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
+  - id: rt_from_rest       # "Refresh Temperature" started with the tub in Rest mode
+    type: bool
+    initial_value: 'false'
+  - id: tub_priming       # true while the tub looks like it is priming after being switched on
+    type: bool
+    initial_value: 'false'
+  - id: cmd_retry          # true while track_climate is resending a command (so it is not tracked twice)
+    type: bool
+    initial_value: 'false'
+  - id: cmd_text           # description of the command being tracked
+    type: std::string
+  - id: setpoint_pending   # true while a change from the "Set Temperature" slider is being sent
+    type: bool
+    initial_value: 'false'
+  - id: probe_active       # true while Ready At is taking a fresh temperature reading
     type: bool
     initial_value: 'false'
   - id: plan_started
@@ -298,13 +556,13 @@ globals:
   - id: plan_ready_ts
     type: uint32_t
     initial_value: '0'
-  - id: trusted_temp        # last water temperature we believe is fresh
+  - id: trusted_temp       # last water temperature we believe is fresh
     type: float
     initial_value: 'NAN'
   - id: trusted_ts
     type: uint32_t
     initial_value: '0'
-  - id: heat_start_temp     # current heating run, for learning the rate (kept through restarts)
+  - id: heat_start_temp    # current heating run, for learning the rate (kept through restarts)
     type: float
     restore_value: true
     initial_value: 'NAN'
@@ -320,7 +578,7 @@ globals:
     type: uint32_t
     restore_value: true
     initial_value: '0'
-  - id: last_run_start_temp # last finished heating run, shown as "Last Heat-up"
+  - id: last_run_start_temp  # last finished heating run, shown as "Last Heat-up"
     type: float
     restore_value: true
     initial_value: 'NAN'
@@ -346,8 +604,193 @@ globals:
     initial_value: 'false'
 
 script:
-  # The planner itself. Runs every minute, and straight away when the target
-  # temperature, Ready At time or planner settings change.
+  # Clean cycle (see the "Clean Cycle" switch)
+  - id: clean_cycle
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(spa)->connected();
+          then:
+            - lambda: |-
+                id(clean_status).publish_state("NOT STARTED - the hot tub controller is not connected to the tub");
+                id(clean_switch).publish_state(false);
+            - script.stop: clean_cycle
+      - lambda: |-
+          id(clean_prev_ready) = id(spa)->ready_mode();
+          id(clean_prev_temp) = id(spa)->target_temp();
+          id(clean_switch).publish_state(true);
+          id(clean_status).publish_state("STARTED - ensure the cleaning fluid is in the hot tub");
+          id(spa)->want_temp(27.0f);
+          id(spa)->want_ready(true);
+          // The water is always changed after the cleaning fluid, so clear a "Change Water" reminder now
+          if (id(spa)->reminder_code() == 0x03) id(spa)->want_clear_reminder();
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                id(spa)->want_jet1_speed(2);
+                id(clean_status).publish_state(str_sprintf("Running - jet run %d of 4", id(clean_run) + 1));
+            - delay: 910s
+            - lambda: id(clean_run) = id(clean_run) + 1;
+      - script.execute: clean_finish
+
+  # Stop early (switch turned off)
+  - id: clean_stop
+    mode: restart
+    then:
+      - script.stop: clean_cycle
+      - lambda: id(clean_status).publish_state("STOPPED - cleaning stopped early");
+      - script.execute: clean_finish
+
+  # Jet off, check, put the mode and temperature back
+  - id: clean_finish
+    mode: restart
+    then:
+      - lambda: id(spa)->want_jet1_speed(0);
+      - wait_until:
+          condition:
+            lambda: return id(spa)->jet1_speed() == 0 && !id(spa_pending).state;
+          timeout: 3min
+      - if:
+          condition:
+            lambda: return id(spa)->jet1_speed() != 0;
+          then:
+            - lambda: id(clean_status).publish_state("JET STILL ON - the jet would not turn off, turn it off at the tub (it may be the tub's own clean-up cycle)");
+      - lambda: |-
+          if (!std::isnan(id(clean_prev_temp))) id(spa)->want_temp(id(clean_prev_temp));
+          id(spa)->want_ready(id(clean_prev_ready));
+          id(clean_run) = 0;
+          id(clean_switch).publish_state(false);
+      - wait_until:
+          condition:
+            lambda: return !id(spa_pending).state;
+          timeout: 3min
+      - if:
+          condition:
+            lambda: return id(spa)->jet1_speed() == 0;
+          then:
+            - lambda: id(clean_status).publish_state("FINISHED - the tub is back to its previous settings");
+
+  # "Refresh Temperature" button. The tub only measures the water while its pump is running, so the
+  # temperature can be old. If the circulation pump is already running or the tub is heating, the
+  # current reading is fresh. Otherwise the tub is put in Ready mode (from Rest; or Rest then Ready if
+  # it was already in Ready with the pump off), which starts the pump; after the pump has been running
+  # for a minute the reading is taken, and the tub goes back to Rest if that is where it started.
+  - id: refresh_temp
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return id(spa)->priming();
+          then:
+            - lambda: |-
+                id(spa)->set_status("Fresh temperature: the tub is priming - try again when it has finished");
+            - script.stop: refresh_temp
+      - if:
+          condition:
+            lambda: return !id(spa)->connected() || std::isnan(id(spa)->target_temp());
+          then:
+            - lambda: |-
+                id(spa)->set_status("Fresh temperature: the tub is not connected");
+            - script.stop: refresh_temp
+      # Pump already running, or heating: the current reading is fresh
+      - if:
+          condition:
+            lambda: return id(spa)->circulation() || id(spa)->heating();
+          then:
+            - lambda: |-
+                const float cur = id(spa)->current_temp();
+                auto now = id(spa_clock).now();
+                if (!std::isnan(cur)) {
+                  id(fresh_val) = cur;
+                  if (now.is_valid()) id(fresh_ts) = (uint32_t) now.timestamp;
+                  id(fresh_temp).update();
+                  id(fresh_temp_time).update();
+                  id(spa)->set_status(str_sprintf("Fresh reading %.1f°C (the pump was already running)", cur));
+                }
+            - script.stop: refresh_temp
+      - lambda: |-
+          id(rt_from_rest) = id(spa)->rest_mode();
+          id(probe_active) = true;   // tells the Ready At planner to leave the tub alone
+          id(spa)->set_status("Taking a fresh temperature reading...");
+      # Ready with the pump off: go to Rest first, so that switching back to Ready starts the pump
+      - if:
+          condition:
+            lambda: return !id(rt_from_rest);
+          then:
+            - lambda: id(spa)->want_ready(false);
+            - wait_until:
+                condition:
+                  lambda: return id(spa)->rest_mode();
+                timeout: 60s
+            - delay: 8s
+      - lambda: id(spa)->want_ready(true);
+      - wait_until:
+          condition:
+            lambda: return id(spa)->ready_mode();
+          timeout: 90s
+      - wait_until:
+          condition:
+            binary_sensor.is_on: spa_circ
+          timeout: 2min
+      - if:
+          condition:
+            binary_sensor.is_on: spa_circ
+          then:
+            - delay: 60s
+            - lambda: |-
+                const float cur = id(spa)->current_temp();
+                auto now = id(spa_clock).now();
+                if (!std::isnan(cur)) {
+                  id(fresh_val) = cur;
+                  if (now.is_valid()) {
+                    id(fresh_ts) = (uint32_t) now.timestamp;
+                    id(trusted_temp) = cur;
+                    id(trusted_ts) = (uint32_t) now.timestamp;
+                  }
+                  id(fresh_temp).update();
+                  id(fresh_temp_time).update();
+                  id(spa)->set_status(str_sprintf("Fresh reading %.1f°C", cur));
+                }
+          else:
+            - lambda: id(spa)->set_status("Could not get a fresh reading - the pump did not start (is the tub priming?)");
+      - lambda: id(probe_active) = false;
+      # Back to Rest if that is where it started (unless the Ready At planner has started heating)
+      - if:
+          condition:
+            lambda: return id(rt_from_rest) && !id(plan_started) && id(spa)->ready_mode();
+          then:
+            - lambda: id(spa)->want_ready(false);
+
+  # Makes sure filter 1 matches the "Set Filter 1 Start Time" and "Set Filter 1 Duration" you chose. The tub
+  # sometimes loses its filter times. Runs whenever the tub reports its filter 1 setting (after a 2 minute
+  # pause) and every hour. The component keeps trying until the tub reports the schedule back correctly.
+  - id: enforce_filter1
+    mode: restart
+    then:
+      - delay: 2min
+      - if:
+          condition:
+            lambda: |-
+              if (!id(spa)->connected()) return false;
+              int sh = 0, sm = 0, dh = 0, dm = 0;
+              if (sscanf(id(f1_start).state.c_str(), "%d:%d", &sh, &sm) != 2) return false;
+              if (sscanf(id(f1_duration).state.c_str(), "%d:%d", &dh, &dm) != 2) return false;
+              char want[32];
+              snprintf(want, sizeof(want), "%02d:%02d for %02d:%02d", sh, sm, dh, dm);
+              const std::string c = id(spa)->filter1_text();
+              return c != "--" && c != want;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Filter 1 is not what was chosen - setting it again"
+            - lambda: |-
+                int sh = 0, sm = 0, dh = 0, dm = 0;
+                sscanf(id(f1_start).state.c_str(), "%d:%d", &sh, &sm);
+                sscanf(id(f1_duration).state.c_str(), "%d:%d", &dh, &dm);
+                id(spa)->want_filter1(sh, sm, dh, dm);
+
   - id: ready_at_update
     mode: single
     then:
@@ -358,17 +801,17 @@ script:
             return;
           }
           const uint32_t ts = (uint32_t) now.timestamp;
-          const float cur = id(spa_therm).current_temperature;
-          const float target = id(spa_therm).target_temperature;
-          const bool heating = id(spa_therm).action == climate::CLIMATE_ACTION_HEATING;
-          const bool ready_mode = id(spa_therm).mode == climate::CLIMATE_MODE_HEAT;
+          const float cur = id(spa)->current_temp();
+          const float target = id(spa)->target_temp();
+          const bool heating = id(spa)->heating();
+          const bool ready_mode = id(spa)->ready_mode();
 
           // 1. Remember the last water temperature we can trust
           //    (pump running, heating, Ready mode, or the reading just changed)
           static float prev_cur = NAN;
           if (!std::isnan(cur)) {
             const bool changed = !std::isnan(prev_cur) && cur != prev_cur;
-            if (!id(probe_active) && (heating || ready_mode || id(spa_circ).state || changed || id(trusted_ts) == 0)) {
+            if (!id(probe_active) && (heating || ready_mode || id(spa)->circulation() || changed || id(trusted_ts) == 0)) {
               id(trusted_temp) = cur;
               id(trusted_ts) = ts;
             }
@@ -415,7 +858,7 @@ script:
               id(last_run_end_ts) = id(heat_last_ts);
               id(last_run_learned) = learn;
               if (learn) {
-                float learned = id(heat_rate).state * 0.7f + sample * 0.3f;  // blend, so it follows the seasons
+                float learned = id(heat_rate).state * 0.7f + sample * 0.3f;   // blend, so it follows the seasons
                 learned = roundf(learned * 2.0f) / 2.0f;
                 ESP_LOGI("ready_at", "Heated %.1f°C in %.0f min = %.1f min per 0.5°C. Rate now %.1f",
                          rise, mins, sample, learned);
@@ -451,7 +894,7 @@ script:
             if (!ready_mode && !heating)
               est -= id(cool_rate).state * ((ts - id(trusted_ts)) / 3600.0f);
           }
-          if (std::isnan(est)) est = target - 6.0f;  // no reading yet: assume 6°C short
+          if (std::isnan(est)) est = target - 6.0f;   // no reading yet: assume 6°C short
 
           const int steps = std::max(0, (int) ceilf((target - est) / 0.5f - 0.01f));
           const int need = std::min(1380, (int) ceilf(steps * id(heat_rate).state + id(plan_margin).state));
@@ -479,9 +922,7 @@ script:
             ESP_LOGI("ready_at", "Heating now: about %.1f°C -> %.1f°C, needs ~%d min, ready at %02d:%02d",
                      est, target, need, ready_m / 60, ready_m % 60);
             if (!ready_mode) {
-              auto call = id(spa_therm).make_call();
-              call.set_mode(climate::CLIMATE_MODE_HEAT);
-              call.perform();
+              id(spa)->want_ready(true);
             }
           }
 
@@ -495,40 +936,35 @@ script:
           }
           const float back = id(rest_after).state;
           if (back <= 0.0f) {
-            id(plan_started) = false;  // stay in Ready mode, plan again tomorrow
+            id(plan_started) = false;          // stay in Ready mode, plan again tomorrow
             return;
           }
           const uint32_t rest_ts = id(plan_ready_ts) + (uint32_t) (back * 3600.0f);
           if (ts >= rest_ts) {
             ESP_LOGI("ready_at", "Back to Rest mode");
-            auto call = id(spa_therm).make_call();
-            call.set_mode(climate::CLIMATE_MODE_OFF);
-            call.perform();
+            id(spa)->want_ready(false);
             id(plan_started) = false;
           } else {
             const int rest_m = (ready_m + (int) (back * 60.0f)) % 1440;
             id(plan_status).publish_state(str_sprintf("Enjoy! Back to Rest at %02d:%02d", rest_m / 60, rest_m % 60));
           }
 
-  # Fresh temperature reading when Ready At is switched on. In Rest mode the spa only
-  # measures the water when the pump runs, so switch to Ready, wait for the pump plus a
-  # minute, take the reading, then go back to Rest (unless it's time to start heating).
+  # Fresh temperature reading for Ready At: in Rest mode the spa only measures the water when the
+  # pump runs, so switch to Ready, wait for the pump plus a minute, read it, then go back to Rest
+  # (unless the new reading means it's time to start heating anyway).
   - id: temp_probe
     mode: restart
     then:
-      - wait_until:  # Spa must be talking first, so we never toggle Rest/Ready blind
+      - wait_until:        # spa must be talking first, so we don't toggle Rest/Ready blind
           condition:
-            lambda: return !std::isnan(id(spa_therm).target_temperature);
+            lambda: return !std::isnan(id(spa)->target_temp());
           timeout: 2min
       - lambda: |-
-          id(probe_active) = !std::isnan(id(spa_therm).target_temperature)
-                             && id(spa_therm).mode == climate::CLIMATE_MODE_OFF;
+          id(probe_active) = !std::isnan(id(spa)->target_temp()) && id(spa)->rest_mode();
           if (id(probe_active)) {
             ESP_LOGI("ready_at", "Checking water temperature (Ready for a minute)");
             id(plan_status).publish_state("Checking water temperature…");
-            auto call = id(spa_therm).make_call();
-            call.set_mode(climate::CLIMATE_MODE_HEAT);
-            call.perform();
+            id(spa)->want_ready(true);
           }
       - if:
           condition:
@@ -537,10 +973,10 @@ script:
             - wait_until:
                 condition:
                   binary_sensor.is_on: spa_circ
-                timeout: 2min
+                timeout: 3min
             - delay: 60s
             - lambda: |-
-                const float cur = id(spa_therm).current_temperature;
+                const float cur = id(spa)->current_temp();
                 auto now = id(spa_clock).now();
                 if (!std::isnan(cur) && now.is_valid()) {
                   id(trusted_temp) = cur;
@@ -548,74 +984,13 @@ script:
                   ESP_LOGI("ready_at", "Fresh reading: %.1f°C", cur);
                 }
                 id(probe_active) = false;
-                if (!id(plan_started) && id(spa_therm).mode == climate::CLIMATE_MODE_HEAT) {
-                  auto call = id(spa_therm).make_call();
-                  call.set_mode(climate::CLIMATE_MODE_OFF);
-                  call.perform();
-                }
-
-# Ready At settings (shown in Home Assistant under Configuration)
-number:
-  - platform: template
-    name: "Heat-up Minutes per 0.5°C"
-    id: heat_rate
-    icon: mdi:thermometer-chevron-up
-    unit_of_measurement: "min"
-    min_value: 5
-    max_value: 90
-    step: 0.5
-    initial_value: 20  # Starting guess; it learns from every heat-up of an hour or more
-    optimistic: true
-    restore_value: true
-    mode: box
-    entity_category: config
-  - platform: template
-    name: "Cool-down °C per Hour"
-    id: cool_rate
-    icon: mdi:thermometer-chevron-down
-    unit_of_measurement: "°C/h"
-    min_value: 0
-    max_value: 2
-    step: 0.05
-    initial_value: 0.3
-    optimistic: true
-    restore_value: true
-    mode: box
-    entity_category: config
-    on_value:
-      - script.execute: ready_at_update
-  - platform: template
-    name: "Ready At Margin"
-    id: plan_margin
-    icon: mdi:timer-plus-outline
-    unit_of_measurement: "min"
-    min_value: 0
-    max_value: 120
-    step: 5
-    initial_value: 15
-    optimistic: true
-    restore_value: true
-    mode: box
-    entity_category: config
-    on_value:
-      - script.execute: ready_at_update
-  - platform: template
-    name: "Back to Rest After"
-    id: rest_after
-    icon: mdi:sleep
-    unit_of_measurement: "h"
-    min_value: 0
-    max_value: 12
-    step: 0.5
-    initial_value: 0  # 0 = stay in Ready after the Ready At time
-    optimistic: true
-    restore_value: true
-    mode: box
-    entity_category: config
-    on_value:
-      - script.execute: ready_at_update
+                if (!id(plan_started) && id(spa)->ready_mode()) id(spa)->want_ready(false);
 
 interval:
   - interval: 60s
     then:
       - script.execute: ready_at_update
+  # Hourly check that the tub still has the filter 1 times we want
+  - interval: 1h
+    then:
+      - script.execute: enforce_filter1
